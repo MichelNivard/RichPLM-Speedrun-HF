@@ -38,7 +38,7 @@ def normalize_update(update, variance):
 class Hybrid:
     """Stack like-shaped layers for each polar iteration. Split fused Q/K/V."""
 
-    def __init__(self, model, peak, steps=5, normalize=False):
+    def __init__(self, model, peak, steps=5, normalize=False, grouped=False):
         self.peak = peak
         self.steps = steps
         self.groups = []
@@ -59,8 +59,25 @@ class Hybrid:
                 )
             )
         matrices = {id(p) for group in self.groups for p in group}
+        adam_groups = {1: [], 3: [], 10: []}
+        for name, p in model.named_parameters():
+            if id(p) in matrices:
+                continue
+            scale = 1
+            if grouped:
+                if name.startswith(
+                    ("token_emb.", "pos_emb.", "engram.near.", "engram.wide.")
+                ):
+                    scale = 10
+                elif not name.startswith(("encoder.", "norm.", "engram.")):
+                    scale = 3
+            adam_groups[scale].append(p)
         self.adam = torch.optim.AdamW(
-            [p for p in model.parameters() if id(p) not in matrices],
+            [
+                dict(params=params, lr_scale=scale, lr=scale * 0.0003)
+                for scale, params in adam_groups.items()
+                if params
+            ],
             lr=0.0003,
             weight_decay=0.01,
             fused=next(model.parameters()).is_cuda,

@@ -28,6 +28,7 @@ def verify(summary, curve, records, rows, recipe):
     sig = summary["signature"]
     expected = dict(
         arm="joint",
+        preset=dict(width=768, layers=16, heads=12, feedforward=3072, rank=128),
         losses=8,
         mlm_weight=0.2,
         seed=7,
@@ -49,12 +50,21 @@ def verify(summary, curve, records, rows, recipe):
         or sum(curve["masked_by_protein"]) != 214270
     ):
         raise ValueError("Benchmark settings or validation masks changed")
+    if bool(sig.get("two_streams", False)) != ("streams" in recipe):
+        raise ValueError("Residual streams setting changed")
+    if bool(sig.get("engram", False)) != ("engram" in recipe):
+        raise ValueError("Engram setting changed")
+    if rows == 1_000_000 and (sig["tokens"], summary["step"]) != (282385238, 3295):
+        raise ValueError("1M exposure changed")
     if rows == 5_000_000 and (sig["tokens"], summary["step"]) != (1419835055, 16478):
         raise ValueError("5M exposure changed")
     if rows == 1_000_000 and len(curve["points"]) != 6:
         raise ValueError("Missing validation checkpoints")
     if rows == 5_000_000 and len(curve["points"]) != 23:
         raise ValueError("Missing validation checkpoints")
+    steps = [1, *range(50, summary["step"], 50), summary["step"]]
+    if [r["step"] for r in records] != steps:
+        raise ValueError("Incomplete training log")
     for record in records:
         expected_loss = 0.2 * record["mlm"] + 0.8 * sum(record[k] for k in AUX) / 7
         if not math.isclose(expected_loss, record["total_loss"], rel_tol=2e-6):
@@ -95,6 +105,13 @@ def read_job(api, job):
     hits = [p for p in points if p["masked_nll"] <= 2.4991136020297073]
     if hits and rows == 5_000_000 and prefix + "target.pt" not in files:
         raise ValueError("Missing time-to-target weights")
+    tail = summary.get("tail_nll", "")
+    if tail != "":
+        if not math.isfinite(tail) or summary["tail_count"] != 63:
+            raise ValueError("Invalid tail average")
+        if tail < summary["nll"] and prefix + "tail.pt" not in files:
+            raise ValueError("Missing averaged weights")
+    window = log[-21:-1]
     result = dict(
         proteins=rows,
         recipe=recipe,
@@ -103,6 +120,12 @@ def read_job(api, job):
         nll=summary["nll"],
         train_s=round(summary["elapsed_s"], 3),
         job_s=job.durations.running_secs,
+        tail_nll=tail,
+        tail_elapsed_s=round(summary["tail_elapsed_s"], 3) if tail != "" else "",
+        **{
+            "train_" + metric: sum(r[metric] for r in window) / len(window)
+            for metric in ("total_loss", "mlm", *AUX)
+        },
         first_target_step=hits[0]["step"] if hits else "",
         first_target_train_s=hits[0]["elapsed_s"] if hits else "",
         first_target_proteins=hits[0]["proteins"] if hits else "",

@@ -1,6 +1,7 @@
 """Offline checks for the eight-loss training changes."""
 
 import copy
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 import speedrun
-from model import Preset, ProteinTransformer
+from model import FlankMemory, Preset, ProteinTransformer, load_checkpoint_model
 from objectives import step_loss
 from protocol import FOLDCOMP_WIDTHS
 from speed_model import Flash, Packed
@@ -73,6 +74,104 @@ class SpeedTests(unittest.TestCase):
             b = self.model.encode(self.aa, self.valid)
         torch.testing.assert_close(a[1:], b[1:], atol=0, rtol=0)
 
+    def test_flank_keys(self):
+        ids = torch.tensor([[1, 2, 22, 3, 4], [5, 6, 21, 21, 21]])
+        valid = ids != 21
+        near, wide = FlankMemory.keys(ids, valid)
+        self.assertEqual(near[0, 2], 2 * 22 + 3)
+        self.assertEqual(wide[0, 2], ((1 * 22 + 2) * 22 + 3) * 22 + 4)
+        self.assertEqual(near[0, 1], 1 * 22 + 21)
+        self.assertEqual(near[1, 0], 20 * 22 + 6)
+        ids[0, 2] = 9
+        ids[1, 2:] = 7
+        for a, b in zip((near, wide), FlankMemory.keys(ids, valid)):
+            self.assertEqual(a[0, 2], b[0, 2])
+            self.assertTrue(torch.equal(a[1], b[1]))
+        ids[0, 3] = 8
+        self.assertNotEqual(FlankMemory.keys(ids, valid)[1][0, 2], wide[0, 2])
+
+    def test_flank_roundtrip(self):
+        self.model.engram = FlankMemory(32)
+        self.aa[0, 1] = 22
+        with patch.object(Flash, "apply", segmented):
+            y = self.model.encode(self.aa, self.valid)
+        with tempfile.TemporaryFile() as f:
+            torch.save(
+                dict(
+                    architecture=self.model.preset.to_dict(),
+                    model_state_dict=self.model.state_dict(),
+                ),
+                f,
+            )
+            f.seek(0)
+            loaded, _ = load_checkpoint_model(f, "cpu")
+        torch.testing.assert_close(
+            y[self.valid],
+            loaded.encode(self.aa, self.valid)[self.valid],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    def test_groups_and_tail(self):
+        from speed_train import TailAverage
+
+        model = self.model
+        opt = Hybrid(model, 0.012, grouped=True)
+        scales = {id(p): g["lr_scale"] for g in opt.param_groups for p in g["params"]}
+        self.assertEqual(scales[id(model.aa.weight)], 3)
+        self.assertEqual(scales[id(model.token_emb.weight)], 10)
+        self.assertEqual(scales[id(model.norm.weight)], 1)
+        self.assertNotIn(id(model.encoder.layers[0].linear1.weight), scales)
+        mean = TailAverage()
+        start = model.aa.weight.detach().clone()
+        mean.observe(model)
+        for p in model.parameters():
+            p.grad = torch.randn_like(p)
+        opt.step()
+        expected = (start + model.aa.weight.detach()) / 2
+        mean.observe(model)
+        mean.apply(model)
+        torch.testing.assert_close(model.aa.weight, expected)
+
+    def test_streams(self):
+        preset = Preset(32, 3, 4, 128, 8)
+        torch.manual_seed(7)
+        control = ProteinTransformer(preset).eval()
+        torch.manual_seed(7)
+        model = ProteinTransformer(preset, two_streams=True).eval()
+        ref = control.encode(self.aa, self.valid)
+        result = model.encode(self.aa, self.valid)
+        torch.testing.assert_close(result[self.valid], ref[self.valid])
+        result[:, :, 0].sum().backward()
+        self.assertGreater(model.streams.gates[1].weight.grad.abs().max().item(), 0)
+        with torch.no_grad():
+            for gate in model.streams.gates:
+                gate.weight.normal_(0, 0.07)
+        x, y, a, b = torch.randn(4, 2, 4, 32)
+        m, d = (x + y) / 2, (x - y) / 2
+        read, (k, w) = model.streams.read(0, m, d)
+        r = model.streams.gates[0](F.layer_norm(m, (32,))).tanh()[..., :1]
+        torch.testing.assert_close(read, (x * (1 + r) + y * (1 - r)) / 2)
+        new, delta = model.streams.write(m, d, (k, w), a, b)
+        torch.testing.assert_close(
+            new + delta, (x * (1 + k) + y * (1 - k)) / 2 + (a + b) * (1 + w)
+        )
+        torch.testing.assert_close(
+            new - delta, (y * (1 + k) + x * (1 - k)) / 2 + (a + b) * (1 - w)
+        )
+        with tempfile.TemporaryFile() as f:
+            torch.save(
+                dict(
+                    architecture=preset.to_dict(), model_state_dict=model.state_dict()
+                ),
+                f,
+            )
+            f.seek(0)
+            loaded, _ = load_checkpoint_model(f, "cpu")
+        torch.testing.assert_close(
+            loaded.encode(self.aa, self.valid), model.encode(self.aa, self.valid)
+        )
+
     def test_muon_restart(self):
         model = self.model
         opt = Hybrid(model, 0.006)
@@ -101,6 +200,12 @@ class SpeedTests(unittest.TestCase):
         jobs = [job(1_000_000, 25), job(5_000_000, 85), job(1_000_000, 25)]
         self.assertEqual(speedrun.reserve(jobs, 1_000_000), 54)
         self.assertEqual(speedrun.reserve(jobs, 5_000_000), 87)
+
+        jobs[0].durations = SimpleNamespace(running_secs=601)
+        jobs[0].status = SimpleNamespace(stage="ERROR")
+        self.assertEqual(speedrun.reserve(jobs, 1_000_000), 54)
+        jobs[0].status.stage = "COMPLETED"
+        self.assertEqual(speedrun.reserve(jobs, 1_000_000), 40)
 
     def test_selective_precision(self):
         from speed_te import precision_ranges

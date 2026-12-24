@@ -74,6 +74,8 @@ class Packed(ProteinTransformer):
         indices, cu = self.layout
         pos = indices % ids.shape[1]
         h = self.token_emb(ids.flatten().index_select(0, indices)) + self.pos_emb(pos)
+        if self.engram is not None:
+            h = h + self.engram(ids, valid, indices)
         for layer in self.encoder.layers:
             h = self.block(layer, h, cu)
         h = self.norm(h)

@@ -29,6 +29,11 @@ MUON = {
     "muon-fused": 0.006,
     "muon-mixed": 0.006,
     "normuon-mixed": 0.006,
+    "muon18-mixed": 0.018,
+    "groups-mixed": 0.012,
+    "engram-groups-mixed": 0.012,
+    "engram-mixed": 0.012,
+    "streams-mixed": 0.012,
     "muon12-mixed": 0.012,
 }
 RECIPES = ("reference", "packed", "nodrop", "fp8", "fused", "mixed", *MUON)
@@ -38,6 +43,30 @@ def schedule(progress):
     if progress < 0.03:
         return progress / 0.03
     return 0.1 + 0.45 * (1 + math.cos(math.pi * (progress - 0.03) / 0.97))
+
+
+class TailAverage:
+    """Uniform mean of late FP32 weights, scored separately from the trained model."""
+
+    def __init__(self):
+        self.count = 0
+        self.mean = []
+
+    @torch.no_grad()
+    def observe(self, model):
+        params = list(model.parameters())
+        self.count += 1
+        if not self.mean:
+            self.mean = [p.detach().clone() for p in params]
+        else:
+            torch._foreach_lerp_(self.mean, params, 1 / self.count)
+
+    @torch.no_grad()
+    def apply(self, model):
+        if not self.count:
+            raise ValueError("Empty weight average")
+        for p, m in zip(model.parameters(), self.mean, strict=True):
+            p.copy_(m)
 
 
 def main(pack, folder, recipe, rows):
@@ -68,6 +97,8 @@ def main(pack, folder, recipe, rows):
         model_type = Fused
     model = model_type(
         preset,
+        engram="engram" in recipe,
+        two_streams="streams" in recipe,
         foldcomp_heads=tuple(FOLDCOMP_WIDTHS),
         bond_mean=data.foldcomp_info["bond_mean"],
         bond_std=data.foldcomp_info["bond_std"],
@@ -81,7 +112,12 @@ def main(pack, folder, recipe, rows):
     if recipe in MUON:
         from speed_muon import Hybrid
 
-        opt = Hybrid(model, MUON[recipe], normalize=recipe.startswith("normuon"))
+        opt = Hybrid(
+            model,
+            MUON[recipe],
+            normalize=recipe.startswith("normuon"),
+            grouped="groups" in recipe,
+        )
     else:
         opt = torch.optim.AdamW(
             model.parameters(), lr=0.0003, weight_decay=0.01, fused=True
@@ -102,6 +138,9 @@ def main(pack, folder, recipe, rows):
         geo=sha256(pack / "geometry/manifest.json"),
         recipe=recipe,
         compile=not fused,
+        engram="engram" in recipe,
+        two_streams="streams" in recipe,
+        parameters=sum(p.numel() for p in model.parameters()),
     )
     if recipe in MUON:
         sig["muon_peak"] = MUON[recipe]
@@ -161,6 +200,8 @@ def main(pack, folder, recipe, rows):
             )
             for r in batches
         )
+    tail = TailAverage() if "groups" in recipe or recipe == "muon18-mixed" else None
+    final_step = 3295 if rows == 1_000_000 else 16478
     mark = time.monotonic()
     for r, batch, layout in stream:
         if fast:
@@ -169,7 +210,8 @@ def main(pack, folder, recipe, rows):
         if fused:
             model.progress = tokens / target
         ratio = schedule((tokens + n) / target)
-        opt.param_groups[0]["lr"] = 0.0003 * ratio
+        for group in opt.param_groups:
+            group["lr"] = group.get("lr_scale", 1) * 0.0003 * ratio
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss, parts = step_loss(model, batch, "joint", 7, step, 256, mlm_weight=0.2)
@@ -183,6 +225,12 @@ def main(pack, folder, recipe, rows):
             )
         opt.step()
         step += 1
+        if (
+            tail is not None
+            and 0 <= final_step - step < 250
+            and (final_step - step) % 4 == 0
+        ):
+            tail.observe(model)
         proteins += len(r)
         tokens += n
         if marks and tokens * 100 >= target * marks[0]:
@@ -218,12 +266,7 @@ def main(pack, folder, recipe, rows):
                 ),
                 folder / "latest.pt",
             )
-    if (
-        marks
-        or tokens != target
-        or proteins != rows
-        or (rows == 5_000_000 and step != 16478)
-    ):
+    if marks or tokens != target or proteins != rows or step != final_step:
         raise ValueError("Incomplete benchmark")
     atomic_save(state, folder / "final.pt")
     summary = dict(
@@ -236,6 +279,21 @@ def main(pack, folder, recipe, rows):
         reserved_GB=record["reserved_GB"],
         gpu=torch.cuda.get_device_name(),
     )
+    if tail is not None:
+        # Keep latest, target, final and the comparison curve untouched.
+        tail.apply(model)
+        panel = curve.panel
+        score = float(panel.score(model).sum() / panel.counts.sum())
+        summary.update(
+            tail_nll=score,
+            tail_count=tail.count,
+            tail_elapsed_s=time.monotonic() - start,
+        )
+        print("TAIL", tail.count, score, flush=True)
+        if score < summary["nll"]:
+            atomic_save(
+                dict(**model_state(), tail_count=tail.count), folder / "tail.pt"
+            )
     (folder / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
     print("FINAL", summary, flush=True)
 

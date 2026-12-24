@@ -1,6 +1,7 @@
 """Submit one 1M or 5M eight-loss job. Each scale has its own $25 budget."""
 
 import argparse
+import math
 import re
 import tarfile
 import tempfile
@@ -40,14 +41,20 @@ def bundle(api, repo):
 
 
 def reserve(jobs, rows):
-    # Charge the entire timeout even on failure. Include two minutes per worker.
+    # Release unused time only for successful, metered jobs. Keep an
+    # extra two minutes per worker even after completion.
     minutes = 0
     for j in jobs:
         env = j.environment or {}
         if env.get("SPEEDRUN") == TAG and env.get("TRAIN_ROWS") == str(rows):
             if j.flavor != "h200":
                 raise ValueError("Unexpected hardware in ledger")
-            minutes += int(env["TIME_LIMIT_MIN"]) + 2
+            duration = getattr(getattr(j, "durations", None), "running_secs", None)
+            state = getattr(getattr(j, "status", None), "stage", None)
+            if state == "COMPLETED" and duration and duration > 0:
+                minutes += math.ceil(duration / 60) + 2
+            else:
+                minutes += int(env["TIME_LIMIT_MIN"]) + 2
     return minutes
 
 
@@ -71,6 +78,11 @@ def main():
             "mixed",
             "muon-mixed",
             "normuon-mixed",
+            "muon18-mixed",
+            "groups-mixed",
+            "engram-groups-mixed",
+            "engram-mixed",
+            "streams-mixed",
             "muon12-mixed",
         ),
     )

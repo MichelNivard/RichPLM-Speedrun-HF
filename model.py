@@ -7,9 +7,14 @@ from torch import nn
 from torch.nn import functional as F
 
 from protocol import (
-    CS219_STATES, DEFAULT_CONTEXT, DEFAULT_MODEL_SIZE, FOLDCOMP_WIDTHS, MODEL_SPECS,
-    context_buckets, foldcomp_heads as canonical_heads,
+    CS219_STATES,
+    DEFAULT_CONTEXT,
+    DEFAULT_MODEL_SIZE,
+    FOLDCOMP_WIDTHS,
+    MODEL_SPECS,
+    context_buckets,
 )
+from protocol import foldcomp_heads as canonical_heads
 
 
 @dataclass(frozen=True)
@@ -51,10 +56,84 @@ def _training_block(layer, x, mask):
     return x + layer.dropout2(layer.linear2(h))
 
 
+class FlankMemory(nn.Module):
+    """Exact bidirectional n-grams over the MLM-corrupted sequence.
+
+    IDs 0..19 are residues, 20 is a boundary and 21 is the mask symbol in
+    the lookup alphabet. Neither lookup includes the centre position.
+    """
+
+    def __init__(self, width):
+        super().__init__()
+        self.near = nn.Embedding(22**2, 64)
+        self.wide = nn.Embedding(22**4, 64)
+        self.proj = nn.Linear(128, width, bias=False)
+        self.gain = nn.Parameter(torch.full((width,), 0.25))
+
+    @staticmethod
+    def keys(ids, valid):
+        # Work in the padded per-chain grid before any packing. Unknown
+        # and padded positions are boundaries, never adjacent proteins.
+        x = torch.where(ids == 22, 21, ids.clamp_max(20)).masked_fill(~valid, 20)
+        x = F.pad(x, (2, 2), value=20)
+        near = x[:, 1:-3] * 22 + x[:, 3:-1]
+        wide = (x[:, :-4] * (22**2) + near) * 22 + x[:, 4:]
+        return near, wide
+
+    def forward(self, ids, valid, indices=None):
+        near, wide = self.keys(ids, valid)
+        if indices is not None:
+            near = near.flatten().index_select(0, indices)
+            wide = wide.flatten().index_select(0, indices)
+        features = torch.cat((self.near(near), self.wide(wide)), dim=-1)
+        return self.gain * self.proj(features)
+
+
+class TwoStreams(nn.Module):
+    """Two-stream mHC adaptation, with token-dependent routing per encoder block.
+
+    Store m=(a+b)/2 and d=(a-b)/2. A symmetric doubly stochastic skip with
+    diagonal (1+k)/2 maps (m,d) to (m,k*d) for -1 <= k <= 1. Read weights
+    are (1+r,1-r)/2. Write weights are (1+w,1-w). The head reads the mean.
+    """
+
+    def __init__(self, width, layers):
+        super().__init__()
+        self.gates = nn.ModuleList()
+        for i in range(layers):
+            gate = nn.Linear(width, 3 if i < layers - 1 else 1)
+            nn.init.zeros_(gate.weight)
+            with torch.no_grad():
+                gate.bias.copy_(
+                    torch.tensor([0.0, 2.0, (-1.0) ** i * 0.55][: gate.out_features])
+                )
+            self.gates.append(gate)
+
+    def read(self, i, mean, diff):
+        z = F.layer_norm(mean, (mean.shape[-1],))
+        gates = self.gates[i](z).tanh().to(mean.dtype).split(1, dim=-1)
+        return torch.addcmul(mean, diff, gates[0]), gates[1:]
+
+    @staticmethod
+    def write(mean, diff, gates, attention, mlp):
+        if gates:
+            keep, write = gates
+            diff = torch.addcmul(diff * keep, attention + mlp, write)
+        return mean + attention + mlp, diff
+
+
 class ProteinTransformer(nn.Module):
     def __init__(
-        self, preset, *, cs219=True, profiles=False, foldcomp_heads=(),
-        bond_mean=None, bond_std=None,
+        self,
+        preset,
+        *,
+        cs219=True,
+        profiles=False,
+        foldcomp_heads=(),
+        bond_mean=None,
+        bond_std=None,
+        engram=False,
+        two_streams=False,
     ):
         super().__init__()
         self.preset = preset
@@ -71,7 +150,9 @@ class ProteinTransformer(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(layer, preset.layers, enable_nested_tensor=False)
+        self.encoder = nn.TransformerEncoder(
+            layer, preset.layers, enable_nested_tensor=False
+        )
         self.norm = nn.LayerNorm(d)
         self.aa = nn.Linear(d, 20)
         self.three_di = nn.Linear(d, 20)
@@ -90,7 +171,9 @@ class ProteinTransformer(nn.Module):
             width = FOLDCOMP_WIDTHS[name]
             if name == "bond_angle":
                 if bond_mean is None or bond_std is None:
-                    raise ValueError("bond_angle requires training-set means and standard deviations")
+                    raise ValueError(
+                        "bond_angle requires training-set means and standard deviations"
+                    )
                 for key, values in (("bond_mean", bond_mean), ("bond_std", bond_std)):
                     values = torch.as_tensor(values, dtype=torch.float32, device="cpu")
                     if values.shape != (width,) or not torch.isfinite(values).all():
@@ -104,8 +187,12 @@ class ProteinTransformer(nn.Module):
             # draws reproducible regardless of which other heads are selected.
             with torch.random.fork_rng(devices=[]):
                 offset = 1 + tuple(FOLDCOMP_WIDTHS).index(name)
-                torch.random.default_generator.manual_seed((torch.initial_seed() + offset) % 2**64)
+                torch.random.default_generator.manual_seed(
+                    (torch.initial_seed() + offset) % 2**64
+                )
                 self.foldcomp_heads[name] = nn.Linear(d, width)
+        self.engram = FlankMemory(d) if engram else None
+        self.streams = TwoStreams(d, preset.layers) if two_streams else None
         self._compiled_encode = None
         self._compiled_block = None
 
@@ -113,7 +200,9 @@ class ProteinTransformer(nn.Module):
         """Compile training functions only. Keep native parameters for DDP and checkpoints."""
         if mode == "blocks":
             # Share the compiled function between layers and allow different batch shapes.
-            self._compiled_block = torch.compile(_training_block, backend="inductor", dynamic=True)
+            self._compiled_block = torch.compile(
+                _training_block, backend="inductor", dynamic=True
+            )
             self._compiled_encode = None
         elif mode == "encoder":
             self._compiled_encode = torch.compile(self.encode, backend="inductor")
@@ -124,6 +213,23 @@ class ProteinTransformer(nn.Module):
     def encode(self, ids, valid):
         pos = torch.arange(ids.size(1), device=ids.device)
         h = self.token_emb(ids) + self.pos_emb(pos)
+        if self.engram is not None:
+            h = h + self.engram(ids, valid)
+        if self.streams is not None:
+            diff = torch.zeros_like(h)
+            for i, layer in enumerate(self.encoder.layers):
+                read, gates = self.streams.read(i, h, diff)
+                x = layer.norm1(read)
+                attn = layer.self_attn(
+                    x, x, x, key_padding_mask=~valid, need_weights=False
+                )[0]
+                attn = layer.dropout1(attn)
+                x = layer.norm2(read + attn)
+                mlp = layer.dropout2(
+                    layer.linear2(layer.dropout(layer.activation(layer.linear1(x))))
+                )
+                h, diff = self.streams.write(h, diff, gates, attn, mlp)
+            return self.norm(h)
         if self.training and self._compiled_block is not None:
             # Unlike src_key_padding_mask, True in the SDPA mask denotes a valid key.
             mask = valid[:, None, None, :]
@@ -148,7 +254,9 @@ class ProteinTransformer(nn.Module):
         for name, head in self.foldcomp_heads.items():
             if name in objectives:
                 pred = head(h)
-                out[name] = pred if name == "bond_angle" else pred.unflatten(-1, (-1, 2))
+                out[name] = (
+                    pred if name == "bond_angle" else pred.unflatten(-1, (-1, 2))
+                )
         return out
 
     def angle_degrees(self, name, prediction):
@@ -168,7 +276,9 @@ def load_checkpoint_model(path, device):
     if saved is not None and Preset(**saved) != preset:
         raise ValueError("checkpoint architecture does not match training signature")
     state = ck["model_state_dict"]
-    names = [name for name in FOLDCOMP_WIDTHS if f"foldcomp_heads.{name}.weight" in state]
+    names = [
+        name for name in FOLDCOMP_WIDTHS if f"foldcomp_heads.{name}.weight" in state
+    ]
     if ck.get("signature", {}).get("foldcomp_heads", names) != names:
         raise ValueError("Foldcomp heads do not match checkpoint signature")
     model = ProteinTransformer(
@@ -178,6 +288,8 @@ def load_checkpoint_model(path, device):
         foldcomp_heads=names,
         bond_mean=state.get("bond_mean"),
         bond_std=state.get("bond_std"),
+        engram="engram.near.weight" in state,
+        two_streams="streams.gates.0.weight" in state,
     )
     model.load_state_dict(state)
     return model.to(device).eval(), ck

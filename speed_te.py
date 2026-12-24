@@ -70,20 +70,30 @@ class Fused(Packed):
         indices, cu = self.layout
         pos = indices % ids.shape[1]
         h = self.token_emb(ids.flatten().index_select(0, indices)) + self.pos_emb(pos)
+        if self.engram is not None:
+            h = h + self.engram(ids, valid, indices)
         # One isolated dummy segment for aligned GEMMs. Exclude it from every head.
         pad = (-len(indices)) % 16
         if pad:
             h = F.pad(h, (0, 0, 0, pad))
             cu = torch.cat((cu, cu[-1:] + pad))
         h = h.bfloat16()
+        diff = torch.zeros_like(h) if self.streams is not None else None
         ranges = precision_ranges(self.mode, self.progress, len(self.wrappers))
         for lo, hi, enabled in ranges:
             with self.ctx(enabled=enabled):
-                for qkv, out, mlp in self.wrappers[lo:hi]:
-                    q, k, v = qkv(h).view(-1, 3, self.preset.heads, 64).unbind(1)
+                for i, (qkv, out, mlp) in enumerate(self.wrappers[lo:hi], lo):
+                    read = h
+                    if self.streams is not None:
+                        read, gates = self.streams.read(i, h, diff)
+                    q, k, v = qkv(read).view(-1, 3, self.preset.heads, 64).unbind(1)
                     hidden = Flash.apply(q, k, v, cu, 0.0)
-                    h = h + out(hidden.flatten(1))
-                    h = h + mlp(h)
+                    attention = out(hidden.flatten(1))
+                    x = read + attention
+                    if self.streams is None:
+                        h = x + mlp(x)
+                    else:
+                        h, diff = self.streams.write(h, diff, gates, attention, mlp(x))
         if self.checked != ranges:
             active = [bool(m.fp8) for block in self.wrappers for m in block]
             expected = [

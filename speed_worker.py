@@ -29,7 +29,7 @@ def main():
     if "H200" not in gpu or "\n" in gpu:
         raise ValueError(gpu)
     start = int(e["RICHPLM_START_EPOCH"])
-    retrieve(Path("/work/pack"), int(e["TRAIN_ROWS"]))
+    retrieve(Path("/work/pack"), min(5_000_000, int(e["TRAIN_ROWS"])))
     print("DATA_READY", gpu, recipe, time.time() - start, flush=True)
     folder = Path("/work/runs") / recipe
     with ThreadPoolExecutor(1) as pool:

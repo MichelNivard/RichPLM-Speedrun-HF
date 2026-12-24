@@ -134,6 +134,7 @@ class ProteinTransformer(nn.Module):
         bond_std=None,
         engram=False,
         two_streams=False,
+        gated_skip=False,
     ):
         super().__init__()
         self.preset = preset
@@ -192,6 +193,12 @@ class ProteinTransformer(nn.Module):
                 )
                 self.foldcomp_heads[name] = nn.Linear(d, width)
         self.engram = FlankMemory(d) if engram else None
+        if gated_skip and (preset.layers < 8 or d < 12 or two_streams):
+            raise ValueError("Gated skip needs at least 8 layers and one stream")
+        self.skip_gate = nn.Linear(12, 1) if gated_skip else None
+        if gated_skip:
+            nn.init.zeros_(self.skip_gate.weight)
+            nn.init.constant_(self.skip_gate.bias, -1.5)
         self.streams = TwoStreams(d, preset.layers) if two_streams else None
         self._compiled_encode = None
         self._compiled_block = None
@@ -215,6 +222,16 @@ class ProteinTransformer(nn.Module):
         h = self.token_emb(ids) + self.pos_emb(pos)
         if self.engram is not None:
             h = h + self.engram(ids, valid)
+        if self.skip_gate is not None:
+            saved = None
+            gate = self.skip_gate(h[..., :12]).sigmoid()
+            for i, layer in enumerate(self.encoder.layers):
+                if i == 7:
+                    h = torch.addcmul(h, gate, saved)
+                h = layer(h, src_key_padding_mask=~valid)
+                if i == 3:
+                    saved = h
+            return self.norm(h)
         if self.streams is not None:
             diff = torch.zeros_like(h)
             for i, layer in enumerate(self.encoder.layers):
@@ -290,6 +307,7 @@ def load_checkpoint_model(path, device):
         bond_std=state.get("bond_std"),
         engram="engram.near.weight" in state,
         two_streams="streams.gates.0.weight" in state,
+        gated_skip="skip_gate.weight" in state,
     )
     model.load_state_dict(state)
     return model.to(device).eval(), ck

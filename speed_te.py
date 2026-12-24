@@ -79,10 +79,15 @@ class Fused(Packed):
             cu = torch.cat((cu, cu[-1:] + pad))
         h = h.bfloat16()
         diff = torch.zeros_like(h) if self.streams is not None else None
+        if self.skip_gate is not None:
+            saved = None
+            gate = self.skip_gate(h[..., :12]).sigmoid().to(h.dtype)
         ranges = precision_ranges(self.mode, self.progress, len(self.wrappers))
         for lo, hi, enabled in ranges:
             with self.ctx(enabled=enabled):
                 for i, (qkv, out, mlp) in enumerate(self.wrappers[lo:hi], lo):
+                    if self.skip_gate is not None and i == 7:
+                        h = torch.addcmul(h, gate, saved)
                     read = h
                     if self.streams is not None:
                         read, gates = self.streams.read(i, h, diff)
@@ -94,6 +99,8 @@ class Fused(Packed):
                         h = x + mlp(x)
                     else:
                         h, diff = self.streams.write(h, diff, gates, attention, mlp(x))
+                    if self.skip_gate is not None and i == 3:
+                        saved = h
         if self.checked != ranges:
             active = [bool(m.fp8) for block in self.wrappers for m in block]
             expected = [

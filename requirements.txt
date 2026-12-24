@@ -1,3 +1,4 @@
-huggingface_hub==2.7.0
+huggingface_hub==2.8.0
 numpy==2.2.6
 lmdb>=1.5,<3
+zstandard==0.25.0

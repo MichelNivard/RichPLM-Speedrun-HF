@@ -172,6 +172,41 @@ class SpeedTests(unittest.TestCase):
             loaded.encode(self.aa, self.valid), model.encode(self.aa, self.valid)
         )
 
+    def test_paired_qk(self):
+        from speed_muon import paired_qk
+
+        x = torch.randn(6, 32, 32)
+        y = paired_qk(x, 8).reshape(2, 3, 32, 32)
+        for i in range(2):
+            for j in range(3):
+                w = 16 if j < 2 else 32
+                expected = polar(x[i * 3 + j].reshape(-1, w, 32), express=True)
+                torch.testing.assert_close(y[i, j], expected.view(32, 32))
+        self.assertTrue(polar(torch.zeros_like(x), express=True).eq(0).all())
+        opt = Hybrid(self.model, 0.012, express=True, paired=True, grouped=True)
+        for p in self.model.parameters():
+            p.grad = torch.randn_like(p)
+        opt.step()
+        self.assertTrue(all(torch.isfinite(p).all() for p in self.model.parameters()))
+        with self.assertRaises(ValueError):
+            Hybrid(self.model, 0.012).load_state_dict(opt.state_dict())
+
+    def test_gated_skip(self):
+        preset = Preset(32, 8, 4, 128, 8)
+        m = ProteinTransformer(preset, gated_skip=True).eval()
+        y = m.encode(self.aa, self.valid)
+        y[..., 0].sum().backward()
+        self.assertGreater(m.skip_gate.weight.grad.abs().max().item(), 0)
+        with tempfile.TemporaryFile() as f:
+            torch.save(
+                dict(architecture=preset.to_dict(), model_state_dict=m.state_dict()), f
+            )
+            f.seek(0)
+            loaded, _ = load_checkpoint_model(f, "cpu")
+        torch.testing.assert_close(y, loaded.encode(self.aa, self.valid))
+        aa = self.aa.masked_fill(~self.valid, 4)
+        torch.testing.assert_close(y[self.valid], m.encode(aa, self.valid)[self.valid])
+
     def test_muon_restart(self):
         model = self.model
         opt = Hybrid(model, 0.006)
@@ -206,6 +241,162 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(speedrun.reserve(jobs, 1_000_000), 54)
         jobs[0].status.stage = "COMPLETED"
         self.assertEqual(speedrun.reserve(jobs, 1_000_000), 40)
+
+        jobs[0].status.stage = "CANCELED"
+        self.assertEqual(speedrun.reserve(jobs, 1_000_000), 40)
+
+    def test_time_to_target(self):
+        from speed_report import AUX, GEO, MASK, PACK, verify
+
+        sig = dict(
+            arm="joint",
+            preset=Preset().to_dict(),
+            losses=8,
+            mlm_weight=0.2,
+            seed=7,
+            batch=98304,
+            loss_version=9,
+            distance_mode="full",
+            pack=PACK,
+            geo=GEO,
+            proteins=5000000,
+            recipe="muon12-mixed",
+            foldcomp_heads=list(AUX[2:5]),
+            stop_at_target=True,
+            tokens=1419835055,
+        )
+        end = dict(step=167, proteins=52032, tokens=14248502)
+        summary = dict(
+            signature=sig,
+            step=167,
+            seen=52032,
+            residues=14248502,
+            mask_hash=MASK,
+            stopped_at_target=True,
+            nll=2.49,
+        )
+        points = [
+            dict(step=0, tokens=0, proteins=0, masked_nll=3.0),
+            dict(**end, masked_nll=2.49, target_reached=True),
+        ]
+        curve = dict(
+            signature=sig,
+            mask_hash=MASK,
+            masked_by_protein=[43] * 4270 + [42] * 730,
+            points=points,
+        )
+        records = [
+            dict(step=i, total_loss=1.0, mlm=1.0, **{k: 1.0 for k in AUX})
+            for i in [1, 50, 100, 150, 167]
+        ]
+        records[-1].update(end)
+        args = summary, curve, records, 5000000, "muon12-mixed"
+        self.assertEqual(verify(*args), points)
+        points[0]["masked_nll"] = 2.48
+        with self.assertRaises(ValueError):
+            verify(*args)
+        points[0]["masked_nll"] = 3.0
+        summary["stopped_at_target"] = False
+        with self.assertRaises(ValueError):
+            verify(*args)
+
+    def test_long_schedule(self):
+        from speed_report import AUX, EXTRA_GEO, EXTRA_PACK, GEO, MASK, PACK, verify
+        from validation import PERCENT
+
+        recipe = "engram-groups-mixed"
+        rows = 15000000
+        sig = dict(
+            arm="joint",
+            preset=Preset().to_dict(),
+            losses=8,
+            mlm_weight=0.2,
+            seed=7,
+            batch=98304,
+            loss_version=9,
+            distance_mode="full",
+            pack=PACK,
+            geo=GEO,
+            proteins=rows,
+            recipe=recipe,
+            foldcomp_heads=list(AUX[2:5]),
+            stop_at_target=False,
+            tokens=4174211648,
+            engram=True,
+            extra_pack=EXTRA_PACK,
+            extra_geo=EXTRA_GEO,
+            fresh=True,
+            muon_peak=0.012,
+        )
+        points = [
+            dict(
+                step=48522 * i // 100,
+                tokens=(sig["tokens"] * i + 99) // 100,
+                proteins=rows * i // 100,
+                masked_nll=2.4,
+            )
+            for i in PERCENT
+        ]
+        milestone = dict(
+            step=16478, tokens=1419835055, proteins=5000000, masked_nll=2.45
+        )
+        points.insert(PERCENT.index(35), milestone)
+        curve = dict(
+            signature=sig,
+            mask_hash=MASK,
+            masked_by_protein=[43] * 4270 + [42] * 730,
+            points=points,
+        )
+        records = [
+            dict(step=i, total_loss=1.0, mlm=1.0, **{k: 1.0 for k in AUX})
+            for i in [1, *range(50, 48522, 50), 48522]
+        ]
+        records[-1].update(points[-1])
+        summary = dict(
+            signature=sig,
+            mask_hash=MASK,
+            step=48522,
+            nll=2.4,
+            seen=rows,
+            residues=sig["tokens"],
+        )
+        args = summary, curve, records, rows, recipe
+        self.assertEqual(len(verify(*args)), 24)
+        for obj, key in [
+            (milestone, "tokens"),
+            (sig, "extra_geo"),
+            (sig, "extra_pack"),
+            (sig, "fresh"),
+            (sig, "muon_peak"),
+        ]:
+            with patch.dict(obj, {key: None}), self.assertRaises(ValueError):
+                verify(*args)
+
+    def test_screen_before_promotion(self):
+        from unittest.mock import Mock
+
+        api = Mock()
+
+        def job(recipe, stage="COMPLETED", rows=1000000):
+            return SimpleNamespace(
+                status=SimpleNamespace(stage=stage),
+                environment=dict(
+                    SPEEDRUN=speedrun.TAG, RECIPE=recipe, TRAIN_ROWS=str(rows)
+                ),
+            )
+
+        api.list_jobs.return_value = [
+            job("muon", "RUNNING"),
+            job("muon", "CANCELED"),
+            job("muon", rows=5000000),
+            job("packed"),
+        ]
+        with patch("speed_report.read_job", return_value=({"nll": 2.5}, [])) as read:
+            self.assertIsNone(speedrun.completed_screen(api, "me", "muon"))
+            read.assert_not_called()
+            api.list_jobs.return_value.append(job("muon"))
+            self.assertEqual(speedrun.completed_screen(api, "me", "muon"), {"nll": 2.5})
+            read.assert_called_once()
 
     def test_selective_precision(self):
         from speed_te import precision_ranges
@@ -243,6 +434,25 @@ class SpeedTests(unittest.TestCase):
                         sys,
                         "argv",
                         ["speedrun.py", "5m", recipe, "--repo", "me/out", "--execute"],
+                    ),
+                    self.assertRaises(SystemExit),
+                ):
+                    speedrun.main()
+            for extra in (["--minutes", "180"], ["--stop-at-target"], []):
+                env.update(TRAIN_ROWS="15000000")
+                with (
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "speedrun.py",
+                            "15m",
+                            "engram-groups-mixed",
+                            "--repo",
+                            "me/out",
+                            "--execute",
+                            *extra,
+                        ],
                     ),
                     self.assertRaises(SystemExit),
                 ):

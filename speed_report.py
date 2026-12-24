@@ -8,6 +8,7 @@ from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
 
+from speed_data import EXTRA_GEO, EXTRA_PACK, EXTRA_TOKENS, TOKENS
 from speedrun import TAG
 
 MASK = "bd646baa5c87facaf80f6d389adde5d6277f3928791e5bed007879d499e36ede"
@@ -50,18 +51,69 @@ def verify(summary, curve, records, rows, recipe):
         or sum(curve["masked_by_protein"]) != 214270
     ):
         raise ValueError("Benchmark settings or validation masks changed")
+    if bool(sig.get("gated_skip", False)) != recipe.startswith("skip-"):
+        raise ValueError("Gated skip setting changed")
     if bool(sig.get("two_streams", False)) != ("streams" in recipe):
         raise ValueError("Residual streams setting changed")
     if bool(sig.get("engram", False)) != ("engram" in recipe):
         raise ValueError("Engram setting changed")
-    if rows == 1_000_000 and (sig["tokens"], summary["step"]) != (282385238, 3295):
-        raise ValueError("1M exposure changed")
-    if rows == 5_000_000 and (sig["tokens"], summary["step"]) != (1419835055, 16478):
-        raise ValueError("5M exposure changed")
-    if rows == 1_000_000 and len(curve["points"]) != 6:
-        raise ValueError("Missing validation checkpoints")
-    if rows == 5_000_000 and len(curve["points"]) != 23:
-        raise ValueError("Missing validation checkpoints")
+    points = curve["points"]
+    if rows == 15_000_000:
+        exposure, final_step = TOKENS + EXTRA_TOKENS, 48522
+        marks = (0, 1, 2, *range(5, 101, 5))
+        if (
+            recipe != "engram-groups-mixed"
+            or sig.get("extra_pack") != EXTRA_PACK
+            or sig.get("extra_geo") != EXTRA_GEO
+            or sig.get("fresh") is not True
+            or sig.get("muon_peak") != 0.012
+            or sig.get("stop_at_target") is not False
+            or len(points) != len(marks) + 1
+        ):
+            raise ValueError("Unexpected 15M training schedule or inputs")
+        # A separate milestone falls between the 30% and 35% checks.
+        index = marks.index(35)
+        p = points[index]
+        if (p["step"], p["tokens"], p["proteins"]) != (16478, TOKENS, 5000000):
+            raise ValueError("Missing or incorrect 5M milestone")
+        points = points[:index] + points[index + 1 :]
+    elif rows == 5_000_000:
+        exposure, final_step = 1419835055, 16478
+        marks = (0, 1, 2, *range(5, 101, 5))
+    elif rows == 1_000_000:
+        exposure, final_step = 282385238, 3295
+        marks = (
+            (0, 10, 25, 50, 75, 80, 85, 90, 95, 100)
+            if sig.get("stop_at_target")
+            else (0, 10, 25, 50, 75, 100)
+        )
+    else:
+        raise ValueError("Unknown training scale")
+    if sig["tokens"] != exposure:
+        raise ValueError("Training schedule changed")
+    if not 2 <= len(points) <= len(marks) or any(
+        not 0 <= p["tokens"] * 100 - mark * sig["tokens"] < 100 * sig["batch"]
+        for p, mark in zip(points, marks)
+    ):
+        raise ValueError("Unexpected validation cadence")
+    if summary.get("stopped_at_target", False):
+        if (
+            not sig.get("stop_at_target")
+            or not points[-1].get("target_reached")
+            or points[-1]["masked_nll"] > 2.4991136020297073
+            or any(p["masked_nll"] <= 2.4991136020297073 for p in points[:-1])
+            or not 1 <= summary["step"] <= final_step
+            or not 1 <= summary["seen"] <= rows
+            or not 1 <= summary["residues"] <= sig["tokens"]
+        ):
+            raise ValueError("Invalid first target")
+    elif (
+        summary["step"] != final_step
+        or len(points) != len(marks)
+        or summary.get("seen", rows) != rows
+        or summary.get("residues", exposure) != exposure
+    ):
+        raise ValueError("Incomplete run")
     steps = [1, *range(50, summary["step"], 50), summary["step"]]
     if [r["step"] for r in records] != steps:
         raise ValueError("Incomplete training log")
@@ -73,8 +125,8 @@ def verify(summary, curve, records, rows, recipe):
     for end in (records[-1], points[-1]):
         if (end["step"], end["tokens"], end["proteins"]) != (
             summary["step"],
-            sig["tokens"],
-            rows,
+            summary.get("residues", sig["tokens"]),
+            summary.get("seen", rows),
         ):
             raise ValueError("Incomplete run")
     if summary["nll"] != points[-1]["masked_nll"] or not math.isfinite(summary["nll"]):
@@ -92,6 +144,8 @@ def read_job(api, job):
     files = {f.rfilename for f in info.siblings}
     if not {prefix + "final.pt", prefix + "latest.pt"} <= files:
         raise ValueError("Missing weights")
+    if rows == 15_000_000 and prefix + "at_5m.pt" not in files:
+        raise ValueError("Missing 5M milestone weights")
 
     def get(file):
         return Path(hf_hub_download(repo, prefix + file, revision=info.sha)).read_text()
@@ -103,7 +157,11 @@ def read_job(api, job):
     if env["CODE_REV"] != summary["code"]:
         raise ValueError("Code revision mismatch")
     hits = [p for p in points if p["masked_nll"] <= 2.4991136020297073]
-    if hits and rows == 5_000_000 and prefix + "target.pt" not in files:
+    if (
+        hits
+        and (rows == 5_000_000 or summary.get("stopped_at_target"))
+        and prefix + "target.pt" not in files
+    ):
         raise ValueError("Missing time-to-target weights")
     tail = summary.get("tail_nll", "")
     if tail != "":
@@ -116,7 +174,9 @@ def read_job(api, job):
         proteins=rows,
         recipe=recipe,
         steps=summary["step"],
-        residues=summary["signature"]["tokens"],
+        residues=points[-1]["tokens"],
+        seen=points[-1]["proteins"],
+        stopped_at_target=summary.get("stopped_at_target", False),
         nll=summary["nll"],
         train_s=round(summary["elapsed_s"], 3),
         job_s=job.durations.running_secs,

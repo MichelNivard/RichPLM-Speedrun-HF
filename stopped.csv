@@ -1,0 +1,5 @@
+recipe,observation,step,seen,residues,nll,trainer_s,peak_GB_at_last_log,uploaded_step,elapsed_before_cancel_s
+muon,first_target,5773,1756009,497028773,2.494870943520822,1322.931,53.743,5000,1485
+muon-nodrop,first_target,4129,1270953,354973540,2.49725797781454,855.935,46.496,5000,1374
+muon-mixed,first_target,4129,1270953,354973540,2.4983648627941117,772.213,44.108,6000,1384
+paired-engram-groups-mixed,last_before_cancellation,2477,753385,212986293,2.648491759374149,487.364,44.467,3000,789

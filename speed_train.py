@@ -4,6 +4,7 @@ import json
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -13,7 +14,15 @@ from fetch import sha256
 from model import Preset, ProteinTransformer
 from objectives import step_loss
 from protocol import FOLDCOMP_WIDTHS, LOSS_VERSION
-from speed_data import MASK, PACK, TOKENS
+from speed_data import (
+    EXTRA_GEO,
+    EXTRA_PACK,
+    EXTRA_TOKENS,
+    MASK,
+    PACK,
+    TOKENS,
+    second_pack,
+)
 from speed_model import Packed, prefetch
 from train import atomic_save
 from validation import PERCENT, ValidationCurve
@@ -34,6 +43,9 @@ MUON = {
     "engram-groups-mixed": 0.012,
     "engram-mixed": 0.012,
     "streams-mixed": 0.012,
+    "skip-engram-groups-mixed": 0.012,
+    "polar-engram-groups-mixed": 0.012,
+    "paired-engram-groups-mixed": 0.012,
     "muon12-mixed": 0.012,
 }
 RECIPES = ("reference", "packed", "nodrop", "fp8", "fused", "mixed", *MUON)
@@ -69,24 +81,49 @@ class TailAverage:
             p.copy_(m)
 
 
+def two_packs(data, pack, device):
+    # The second corpus is verified in full before its first training batch.
+    original = json.loads((pack / "manifest.json").read_bytes())
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(second_pack, pack.parent / "extra", original)
+        for part in range(2):
+            if part:
+                root = future.result()
+                data = Corpus(root, "train", root / "geometry")
+                if (
+                    len(data.length) != 10_000_000
+                    or data.off[-1] != EXTRA_TOKENS
+                    or data.loss_version != LOSS_VERSION
+                ):
+                    raise ValueError("Wrong extension")
+            for r, batch, layout in prefetch(data, data.batches(7, 0, BATCH), device):
+                yield r, batch, layout, int(data.length[r].sum())
+
+
 def main(pack, folder, recipe, rows):
-    if rows not in (1_000_000, 5_000_000) or recipe not in RECIPES:
+    long_run = rows == 15_000_000
+    if long_run and (
+        recipe != "engram-groups-mixed" or os.environ.get("STOP_AT_TARGET") == "1"
+    ):
+        raise ValueError("Only full grouped Muon plus engram at 15M")
+    if rows not in (1_000_000, 5_000_000, 15_000_000) or recipe not in RECIPES:
         raise ValueError("Unknown speedrun")
     if sha256(pack / "manifest.json") != PACK:
         raise ValueError("Wrong benchmark pack")
+    stop_on_hit = os.environ.get("STOP_AT_TARGET", "0") == "1"
     device = torch.device("cuda")
     start = time.monotonic()
     torch.manual_seed(7)
     torch.set_float32_matmul_precision("high")
     data = Corpus(pack, "train", pack / "geometry")
     if (
-        len(data.length) != rows
-        or (rows == 5_000_000 and data.off[-1] != TOKENS)
+        len(data.length) != min(rows, 5_000_000)
+        or (rows >= 5_000_000 and data.off[-1] != TOKENS)
         or data.loss_version != LOSS_VERSION
     ):
         raise ValueError("Wrong corpus")
     # Prefix of the original training split, never a new validation split.
-    target = int(data.off[rows])
+    target = int(data.off[-1]) + (EXTRA_TOKENS if long_run else 0)
     fast = recipe != "reference"
     preset = Preset()
     model_type = Packed if fast else ProteinTransformer
@@ -99,6 +136,7 @@ def main(pack, folder, recipe, rows):
         preset,
         engram="engram" in recipe,
         two_streams="streams" in recipe,
+        gated_skip=recipe.startswith("skip-"),
         foldcomp_heads=tuple(FOLDCOMP_WIDTHS),
         bond_mean=data.foldcomp_info["bond_mean"],
         bond_std=data.foldcomp_info["bond_std"],
@@ -117,6 +155,8 @@ def main(pack, folder, recipe, rows):
             MUON[recipe],
             normalize=recipe.startswith("normuon"),
             grouped="groups" in recipe,
+            express=recipe.startswith(("polar-", "paired-")),
+            paired=recipe.startswith("paired-"),
         )
     else:
         opt = torch.optim.AdamW(
@@ -140,15 +180,22 @@ def main(pack, folder, recipe, rows):
         compile=not fused,
         engram="engram" in recipe,
         two_streams="streams" in recipe,
+        gated_skip=recipe.startswith("skip-"),
+        stop_at_target=stop_on_hit,
         parameters=sum(p.numel() for p in model.parameters()),
     )
+    if long_run:
+        sig.update(extra_pack=EXTRA_PACK, extra_geo=EXTRA_GEO, fresh=True)
     if recipe in MUON:
         sig["muon_peak"] = MUON[recipe]
     folder.mkdir(parents=True, exist_ok=False)
     curve = ValidationCurve(Corpus(pack, "valid"), device, folder, sig, 0)
     if curve.panel.mask_hash != MASK or curve.panel.counts.sum() != 214270:
         raise ValueError("Validation panel mismatch")
-    marks = list(PERCENT[1:] if rows == 5_000_000 else (10, 25, 50, 75, 100))
+    marks = list(PERCENT[1:] if rows >= 5_000_000 else (10, 25, 50, 75, 100))
+
+    if stop_on_hit and rows == 1_000_000:
+        marks = [10, 25, 50, 75, 80, 85, 90, 95, 100]
 
     def model_state():
         return dict(
@@ -164,7 +211,7 @@ def main(pack, folder, recipe, rows):
         point = curve.points[-1]
         point["elapsed_s"] = round(time.monotonic() - start, 3)
         if (
-            rows == 5_000_000
+            (rows == 5_000_000 or stop_on_hit)
             and point["masked_nll"] <= REFERENCE_NLL
             and not (folder / "target.pt").exists()
         ):
@@ -181,8 +228,11 @@ def main(pack, folder, recipe, rows):
 
     step = tokens = proteins = previous = 0
     validate()
+    stopped = False
     batches = data.batches(7, 0, BATCH)
-    if fast:
+    if long_run:
+        stream = two_packs(data, pack, device)
+    elif fast:
         stream = prefetch(data, batches, device)
     else:
         stream = (
@@ -200,13 +250,16 @@ def main(pack, folder, recipe, rows):
             )
             for r in batches
         )
+    if not long_run:
+        stream = (
+            (r, batch, layout, int(data.length[r].sum())) for r, batch, layout in stream
+        )
     tail = TailAverage() if "groups" in recipe or recipe == "muon18-mixed" else None
-    final_step = 3295 if rows == 1_000_000 else 16478
+    final_step = {1_000_000: 3295, 5_000_000: 16478, 15_000_000: 48522}[rows]
     mark = time.monotonic()
-    for r, batch, layout in stream:
+    for r, batch, layout, n in stream:
         if fast:
             model.layout = layout
-        n = int(data.length[r].sum())
         if fused:
             model.progress = tokens / target
         ratio = schedule((tokens + n) / target)
@@ -233,10 +286,17 @@ def main(pack, folder, recipe, rows):
             tail.observe(model)
         proteins += len(r)
         tokens += n
+        if long_run and step == 16478:
+            if proteins != 5_000_000 or tokens != TOKENS:
+                raise ValueError("5M boundary mismatch")
+            validate()
+            atomic_save(model_state(), folder / "at_5m.pt")
+            print("FIVE_MILLION", step, tokens, flush=True)
         if marks and tokens * 100 >= target * marks[0]:
             marks.pop(0)
             validate()
-        if step == 1 or step % 50 == 0 or tokens == target:
+            stopped = stop_on_hit and curve.points[-1].get("target_reached", False)
+        if step == 1 or step % 50 == 0 or tokens == target or stopped:
             torch.cuda.synchronize()
             now = time.monotonic()
             record = dict(
@@ -255,7 +315,7 @@ def main(pack, folder, recipe, rows):
             with (folder / "steps.jsonl").open("a") as f:
                 print(line, file=f)
             mark, previous = now, tokens
-        if step % 1000 == 0 or tokens == target:
+        if step % 1000 == 0 or tokens == target or stopped:
             state = model_state()
             atomic_save(
                 dict(
@@ -266,12 +326,19 @@ def main(pack, folder, recipe, rows):
                 ),
                 folder / "latest.pt",
             )
-    if marks or tokens != target or proteins != rows or step != final_step:
+        if stopped:
+            break
+    if not stopped and (
+        marks or tokens != target or proteins != rows or step != final_step
+    ):
         raise ValueError("Incomplete benchmark")
     atomic_save(state, folder / "final.pt")
     summary = dict(
         signature=sig,
         step=step,
+        seen=proteins,
+        residues=tokens,
+        stopped_at_target=stopped,
         mask_hash=MASK,
         nll=curve.points[-1]["masked_nll"],
         elapsed_s=time.monotonic() - start,
@@ -279,7 +346,7 @@ def main(pack, folder, recipe, rows):
         reserved_GB=record["reserved_GB"],
         gpu=torch.cuda.get_device_name(),
     )
-    if tail is not None:
+    if tail is not None and step == final_step:
         # Keep latest, target, final and the comparison curve untouched.
         tail.apply(model)
         panel = curve.panel

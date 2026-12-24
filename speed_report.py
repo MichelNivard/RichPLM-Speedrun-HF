@@ -1,0 +1,145 @@
+"""Verify completed private runs and export aggregate timing and validation curves."""
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+
+from huggingface_hub import HfApi, hf_hub_download
+
+from speedrun import TAG
+
+MASK = "bd646baa5c87facaf80f6d389adde5d6277f3928791e5bed007879d499e36ede"
+PACK = "e21cc6819501428baef9ba7c931ac5c8fe260f4598afcb28ed03f078359a9334"
+GEO = "67ac0ff70a39b22374997e5afe7aad6f933dc58dc4110b7e3fe269a21c624e8c"
+AUX = (
+    "3di",
+    "cs219",
+    "backbone_torsion",
+    "bond_angle",
+    "sidechain_torsion",
+    "distance_global",
+    "distance_long",
+)
+
+
+def verify(summary, curve, records, rows, recipe):
+    sig = summary["signature"]
+    expected = dict(
+        arm="joint",
+        losses=8,
+        mlm_weight=0.2,
+        seed=7,
+        batch=98304,
+        loss_version=9,
+        distance_mode="full",
+        pack=PACK,
+        geo=GEO,
+        proteins=rows,
+        recipe=recipe,
+        foldcomp_heads=list(AUX[2:5]),
+    )
+    if (
+        any(sig.get(k) != v for k, v in expected.items())
+        or sig != curve["signature"]
+        or summary["mask_hash"] != MASK
+        or curve["mask_hash"] != MASK
+        or len(curve["masked_by_protein"]) != 5000
+        or sum(curve["masked_by_protein"]) != 214270
+    ):
+        raise ValueError("Benchmark settings or validation masks changed")
+    if rows == 5_000_000 and (sig["tokens"], summary["step"]) != (1419835055, 16478):
+        raise ValueError("5M exposure changed")
+    for record in records:
+        expected_loss = 0.2 * record["mlm"] + 0.8 * sum(record[k] for k in AUX) / 7
+        if not math.isclose(expected_loss, record["total_loss"], rel_tol=2e-6):
+            raise ValueError("Weights differ from eight-loss target")
+    points = curve["points"]
+    for end in (records[-1], points[-1]):
+        if (end["step"], end["tokens"], end["proteins"]) != (
+            summary["step"],
+            sig["tokens"],
+            rows,
+        ):
+            raise ValueError("Incomplete run")
+    if summary["nll"] != points[-1]["masked_nll"] or not math.isfinite(summary["nll"]):
+        raise ValueError("Invalid endpoint")
+    return points
+
+
+def read_job(api, job):
+    env = job.environment
+    repo = env["OUTPUT_REPO"]
+    recipe = env["RECIPE"]
+    rows = int(env["TRAIN_ROWS"])
+    info = api.model_info(repo)
+    prefix = "runs/" + recipe + "/"
+    files = {f.rfilename for f in info.siblings}
+    if not {prefix + "final.pt", prefix + "latest.pt"} <= files:
+        raise ValueError("Missing weights")
+
+    def get(file):
+        return Path(hf_hub_download(repo, prefix + file, revision=info.sha)).read_text()
+
+    summary = json.loads(get("summary.json"))
+    curve = json.loads(get("validation_curve.json"))
+    log = [json.loads(line) for line in get("steps.jsonl").splitlines()]
+    points = verify(summary, curve, log, rows, recipe)
+    if env["CODE_REV"] != summary["code"]:
+        raise ValueError("Code revision mismatch")
+    result = dict(
+        proteins=rows,
+        recipe=recipe,
+        steps=summary["step"],
+        residues=summary["signature"]["tokens"],
+        nll=summary["nll"],
+        train_s=round(summary["elapsed_s"], 3),
+        job_s=job.durations.running_secs,
+        peak_GB=round(summary["peak_GB"], 3),
+        reserved_GB=round(summary["reserved_GB"], 3),
+    )
+    return result, [
+        dict(
+            proteins=rows,
+            recipe=recipe,
+            step=p["step"],
+            residues=p["tokens"],
+            nll=p["masked_nll"],
+            elapsed_s=p["elapsed_s"],
+        )
+        for p in points
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    api = HfApi()
+    results, curves = [], []
+    for job in api.list_jobs():
+        if (job.environment or {}).get(
+            "SPEEDRUN"
+        ) != TAG or job.status.stage != "COMPLETED":
+            continue
+        result, curve = read_job(api, job)
+        print(result, flush=True)
+        results.append(result)
+        curves.extend(curve)
+    if not results:
+        raise SystemExit("No completed runs")
+    args.out.mkdir(exist_ok=True, parents=True)
+    for name, rows in [("results", results), ("curves", curves)]:
+        with (args.out / (name + ".csv")).open("w", newline="") as out:
+            writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(
+                sorted(
+                    rows, key=lambda x: (x["proteins"], x["recipe"], x.get("step", 0))
+                )
+            )
+
+
+if __name__ == "__main__":
+    main()

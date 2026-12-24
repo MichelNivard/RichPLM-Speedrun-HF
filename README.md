@@ -1,89 +1,57 @@
-# RichPLM on Hugging Face Jobs
+# RichPLM Speedrun on Hugging Face
 
-The default experiment trains **three matched 114M models** on [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelNivard/RichPLM-UniRef90-2025-03). One H200 job prepares the data once, then runs the 1-, 5- and 8-loss models sequentially. Every model uses the same 100,000 training proteins, 5,000 held-out proteins, 512-position context, 98,304 padded tokens per step, seed 7, compiled BF16 and fused AdamW. The default is a bounded pilot. The [Anvil run plan](https://github.com/MichelNivard/RichPLM-Pilot#readme) covers the whole release and larger sizes.
+This repository benchmarks **one 114M encoder with eight losses** on a single H200. It starts from [RichPLM-HF at 1805657](https://github.com/MichelNivard/RichPLM-HF/tree/1805657ba66d8264ea5d9053c03fb2d306e4a34f). The [modded-nanoGPT speedrun](https://github.com/KellerJordan/modded-nanogpt) inspired the optimizer and precision experiments. A masked protein encoder needs bidirectional attention, a small output vocabulary and dense structural supervision. All variants keep those properties.
 
-## Start a comparison
+## Benchmark
 
-Use Python 3.11 or 3.12. Choose an unused model repository name under your own Hugging Face username. The account needs Jobs access, compute credits and permission to create private model repositories.
+The [original eight-loss run](https://huggingface.co/MichelNivard/RichPLM-UniRef90-5M-H200-Foldcomp/blob/38104fe2af4d361b993ff042d0b95ff530a9e108/runs/extended/summary.json) achieved **2.499114** masked amino-acid negative log likelihood in **4,084 seconds** of H200 job time. Use that result as a historical comparator. The primary metric is total running seconds including data transfer, compilation, validation, checkpointing and uploads. Scheduling is excluded. Compare final validation loss in nats per masked residue and inspect all component losses. Each configuration runs once, without resampling.
+
+The launcher restores the original shuffled, filtered 5M pack from a pinned, public model revision and verifies the inventory and decompressed frames. The original implementation of the downloader is in its [training archive](https://huggingface.co/MichelNivard/RichPLM-UniRef90-5M-H200-Foldcomp/resolve/38104fe2af4d361b993ff042d0b95ff530a9e108/source/train.tar.gz). The default pilot split in the parent repository is different.
+
+- **5M** uses all 5,000,000 training proteins, 1,419,835,055 real residues and 16,478 updates. It retains all 23 evaluation points.
+- **1M** takes the first million rows of the same training split, retains the original training-pack bond normalisation and runs its own full learning-rate schedule. The six evaluation points cover 0%, 10%, 25%, 50%, 75% and 100% of residues. This screen does not reproduce the first fifth of the longer schedule.
+- Both use 5,000 held-out proteins and 214,270 fixed masked residues. A mask hash mismatch aborts training. Seed 7, context 512, 98,304 padded positions per update and a 3% warm-up followed by cosine decay are fixed. The same row order and input corruption apply within each scale. Dropout draws can differ.
+- Inputs are amino acids only. MLM has weight 0.2. Each of 3Di, CS219, global and long-range log distance, backbone torsion, bond angle and sidechain torsion has weight 0.8/7. Every eligible pair is included, with the original per-protein reduction and global target cap. Missing labels have zero contribution.
+
+## Run a benchmark
+
+Use Python 3.11 or 3.12 with a Hugging Face account that can submit Jobs and create private model repositories.
 
 ```bash
-git clone https://github.com/MichelNivard/RichPLM-HF.git
-cd RichPLM-HF
+git clone https://github.com/MichelNivard/RichPLM-Speedrun-HF.git
+cd RichPLM-Speedrun-HF
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 hf auth login
-hf auth whoami
-export OUT=YOUR_USERNAME/richplm-uniref90-100k
-python launch.py gpu --repo "$OUT"
+export OUT=YOUR_USERNAME/richplm-eight-screen
+python speedrun.py 1m reference --repo "$OUT"
 ```
 
-The last command checks the account, job history and hardware price and prints a dry run. The defaults are `--losses 1 5 8 --proteins 100000 --minutes 55 --max-usd 5`. The launcher includes two extra minutes in its cost estimate, verifies the live rate and rejects a price above its configured ceiling. Only the next `--execute` command creates the private output and starts paid compute.
+The example checks availability and the live rate. Add `--execute` to submit paid work. Use a fresh private output name for every run. Submit one at a time and wait for the job ID before the next submission. The Jobs ledger reserves each full timeout plus two minutes, with a separate $25 ceiling per scale across the account's visible jobs carrying the same experiment tag. There are no automatic retries. Use `--minutes` to override the 24-minute or 85-minute default timeout. The limiter cannot coordinate simultaneous submissions from independent machines.
 
-```bash
-python launch.py gpu --repo "$OUT" --execute
-python launch.py status --repo "$OUT"
-```
-
-Use the job URL printed by the launcher for live logs. Preparation happens on the same worker. It downloads verified Parquet shards until the requested rows are available and packs the same contiguous sequence crop and aligned targets for all runs. Each training row is presented once per model. The learning rate peaks at 0.0003 after 3% of the planned non-padding residues, then follows a cosine schedule.
-
-To change the pilot, supply `--proteins N` (up to 1,000,000 training proteins per arm) or a subset such as `--losses 5 8` on both the preview and submission. Use a new output name for each comparison. Increase `--minutes` and the cumulative `--max-usd` explicitly if needed. The time limit includes preparation, compilation and uploads.
-
-## Read results or resume
-
-Look in the private model repository under `runs/`.
-
-| File | How to use it |
+| Recipe | Encoder and optimizer |
 | --- | --- |
-| `plan.json`, `manifest.json`, `geometry.json` | Check the pinned source, protein count, actual cropped residues and pack identity. |
-| `{1,5,8}/steps.jsonl` | Each model directory has its own log of loss components, label counts, throughput and peak memory. |
-| `{1,5,8}/validation_curve.json` | Compare fixed-mask MLM negative log likelihood at matched residue exposure. Lower is better. |
-| `{1,5,8}/latest.pt` | Resume model, optimizer, RNG and minibatch cursor. |
-| `{1,5,8}/final.pt` | Load a finished model for evaluation. |
-| `summary.json` | Confirms matching steps and validation masks and lists final MLM losses. |
+| `reference` | Parent compiled BF16 blocks, padding mask, dropout 0.1 and fused AdamW |
+| `packed` | Pack real residues once, run bidirectional FlashAttention per chain and scatter back for the heads. Overlap CPU reads with training. Keep dropout and AdamW. |
+| `nodrop` | Packed BF16 with dropout disabled |
+| `muon`, `muon12` | Packed BF16 with dropout. Use Muon at peak 0.006 or 0.012 for hidden matrices. |
+| `muon-nodrop` | Packed BF16 with Muon at 0.006 and dropout disabled |
+| `fused`, `fp8` | Packed Transformer Engine with BF16 residuals, fused layer norms and MLP, no dropout, AdamW. Use BF16 or delayed-scaling FP8 projections. |
+| `muon-fused`, `muon-fp8`, `muon12-fp8` | Same fused paths with Muon. The last variant doubles its peak learning rate. |
 
-Compare MLM on the same masks. The total training loss combines different targets in each model. The worker periodically uploads checkpoints and saves after each model. If the time reserve is reached, a job may exit with partial progress. Check `status` and the saved files. After the worker stops, use the same output, protein count and loss selection with `--resume`. The example below allows up to $10 **in total** across the original job and the retry.
+The [Muon](https://github.com/KellerJordan/Muon) implementation batches like-shaped layers, separates Q, K and V and applies five Newton–Schulz iterations. Momentum rises from 0.85 to 0.95 over 300 steps. Embeddings, layer norms, biases and all prediction heads stay on fused AdamW at peak 0.0003. The FP8 path checks all 48 Transformer Engine modules and shares FP32 parameters with the original evaluation model. Each chain gets its own segment, including a separate alignment segment if required. The packed kernel calls the PyTorch FlashAttention operators in the pinned NVIDIA container.
 
-```bash
-python launch.py gpu --repo "$OUT" --resume --max-usd 10
-python launch.py gpu --repo "$OUT" --resume --max-usd 10 --execute
-```
+## Inspect results
 
-Resume uses the original code bundle, reconstructs the pack and verifies its recorded hashes. It skips completed models and continues the incomplete one from the last uploaded checkpoint. A failure before that first checkpoint can require restarting an arm. The launcher refuses to start another job for an active or completed comparison.
-
-## What the three models learn
-
-Each model starts from the same encoder initialization and sees the same crops, minibatch order and masked positions within a size. Inputs are amino acids only. The number in each run directory identifies the loss recipe.
-
-| Run | Training targets | Coefficients |
-| --- | --- | --- |
-| `1` | Masked amino acids (MLM) | 100% MLM |
-| `5` | MLM, 3Di, CS219, global and long-range Cα log distance | 20% each |
-| `8` | All five plus backbone torsions, bond angles and side-chain reconstruction angles | 20% MLM and 80% divided equally among seven auxiliaries |
-
-These are fixed loss coefficients. Gradient magnitudes can differ. The two distance terms use all eligible pairs with pLDDT ≥70 at both ends. The global target is capped at 64 Å. The long-range term uses sequence separation ≥24 with an uncapped target. Only 22,406,440 of 138,315,685 proteins have CS219. Its cross-entropy averages over labeled positions, including unmasked ones. State 219 is ignored. A batch with no labels contributes zero to that term. Missing CS219 never removes a protein.
-
-The three Foldcomp fields stay separate. The loader decodes `minimum + code × step` for the selected targets in each batch. Torsions use sine and cosine, bonds use training-only means and standard deviations, and undefined slots are masked. To run a custom subset, use the [separate head instructions](LEGACY.md#optional-foldcomp-prediction-heads) with `--arm` and an explicit token budget. That historical interface gives each enabled term equal weight.
-
-The source is [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelNivard/RichPLM-UniRef90-2025-03/tree/a33918e2c5dee56f0197655cd7b7d732b14fff78). `uniref90.py` verifies the pinned shard receipts, sequence hashes and track alignment. It reserves the first 5,000 rows as a fixed internal panel and checks for exact sequence overlap with training. The panel comes from the start of the release and may have different coverage from later shards. This check allows related sequences. External benchmark exclusion and homology screening would require a separately defined split.
-
-## Run locally or test without credits
-
-For a local run, install PyTorch 2.5–2.x with the correct accelerator support, PyArrow 16–26 and NumPy 2. Use Linux with `curl`. The following test works offline on CPU with synthetic Parquet fixtures. It covers an interrupted eight-loss run and checks the final weights against uninterrupted training.
+Each output repository contains the submitted source archive and a directory under `runs/RECIPE/`. Look for `summary.json`, `steps.jsonl`, `validation_curve.json`, `latest.pt` and `final.pt`. The latter loads through the original `model.load_checkpoint_model`. Latest snapshots include optimizer state. The speedrun launcher starts fresh runs only. FP8 scaling history is transient, so snapshots do not provide exact FP8 replay.
 
 ```bash
-OMP_NUM_THREADS=1 python -m unittest test_recipes test_uniref90 test_hf90
+python speed_report.py work/report
 ```
 
-The following example downloads a verified subset and trains on one local GPU. Use a fresh directory. It will consume GPU time. `--limit` counts all rows including validation, while the Jobs option `--proteins` counts training rows only.
+This checks completed jobs against the fixed panel, run settings and weighted loss before exporting aggregate CSV files. Peak GB is decimal PyTorch allocated memory. Reserved memory is reported separately. Neither includes every external CUDA allocation. These are H200 timings. An 80 GB working set is a portability target and does not establish H100 performance.
 
-```bash
-python uniref90.py work/pack --limit 105000 --valid 5000 --context 512
-for k in 1 5 8; do
-  python train.py work/pack "work/runs/$k" --losses "$k" --compile
-done
-```
+For offline checks install CPU PyTorch, PyArrow and zstandard in addition to the launcher requirements, then run `OMP_NUM_THREADS=1 python -m unittest test_speedrun test_recipes test_uniref90 test_hf90`. The packed attention test substitutes segmented CPU SDPA to check boundaries, losses and gradients. The paid runs exercise the actual CUDA kernels.
 
-For the optional frozen-encoder evaluation, run `python evaluate.py work/pack work/pack/geometry work/runs/8/final.pt work/eval/8`, substituting 1 and 5 for the other arms. This fits fresh probes on half of the 5,000 held-out proteins and scores the other half. The Jobs summary itself reports fixed-mask MLM.
-
-The [historical runbook](LEGACY.md) preserves the screened UniRef30 experiment, PSSM supervision and precision trials. Its CPU preparation step is specific to that workflow. Use `launch.py gpu --legacy` for its matching GPU step.
+The parent launch scripts remain available for reproducing prior work. See the [original instructions](https://github.com/MichelNivard/RichPLM-HF/tree/1805657ba66d8264ea5d9053c03fb2d306e4a34f#readme). Use `speedrun.py` for this benchmark.

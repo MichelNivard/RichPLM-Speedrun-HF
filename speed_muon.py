@@ -22,10 +22,23 @@ def polar(x, steps=5):
     return x.mT if transposed else x
 
 
+def normalize_update(update, variance):
+    """NorMuon (arXiv 2510.05491). Preserve the per-matrix Frobenius norm."""
+    axis = -1 if update.shape[-2] >= update.shape[-1] else -2
+    energy = update.float().square().mean(dim=axis, keepdim=True)
+    variance.lerp_(energy, 0.05)
+    inv = variance.clamp_min(1e-10).rsqrt()
+    axes = (-2, -1)
+    original = energy.sum(dim=axes, keepdim=True)
+    scaled = (energy * inv.square()).sum(dim=axes, keepdim=True)
+    factor = inv * (original / scaled.clamp_min(1e-10)).sqrt()
+    return update * factor.to(update.dtype)
+
+
 class Hybrid:
     """Stack like-shaped layers for each polar iteration. Split fused Q/K/V."""
 
-    def __init__(self, model, peak, steps=5):
+    def __init__(self, model, peak, steps=5, normalize=False):
         self.peak = peak
         self.steps = steps
         self.groups = []
@@ -54,6 +67,14 @@ class Hybrid:
         )
         self.param_groups = self.adam.param_groups
         self.iteration = 0
+        self.variance = []
+        if normalize:
+            for i, buf in enumerate(self.buffers):
+                b, r, c = buf.shape
+                if i == 0:
+                    b, r = b * 3, r // 3
+                shape = (b, r, 1) if r >= c else (b, 1, c)
+                self.variance.append(torch.zeros(shape, device=buf.device))
 
     def zero_grad(self, set_to_none=True):
         self.adam.zero_grad(set_to_none=set_to_none)
@@ -74,7 +95,10 @@ class Hybrid:
                 update = update.view(-1, update.size(-1), update.size(-1))
             height, width = update.shape[-2:]
             scale = math.sqrt(max(1.0, height / width))
-            update = polar(update, self.steps).reshape_as(buf)
+            update = polar(update, self.steps)
+            if self.variance:
+                update = normalize_update(update, self.variance[i])
+            update = update.reshape_as(buf)
             torch._foreach_mul_(params, 1 - lr * 0.01)
             torch._foreach_add_(params, list(update.unbind()), alpha=-lr * scale)
         self.iteration += 1
@@ -83,6 +107,7 @@ class Hybrid:
         return dict(
             adam=self.adam.state_dict(),
             momentum=self.buffers,
+            variance=self.variance,
             iteration=self.iteration,
             peak=self.peak,
             steps=self.steps,
@@ -93,5 +118,7 @@ class Hybrid:
             raise ValueError("Muon configuration changed")
         self.adam.load_state_dict(state["adam"])
         for buf, value in zip(self.buffers, state["momentum"], strict=True):
+            buf.copy_(value)
+        for buf, value in zip(self.variance, state.get("variance", []), strict=True):
             buf.copy_(value)
         self.iteration = state["iteration"]

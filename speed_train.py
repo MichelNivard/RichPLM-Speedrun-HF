@@ -18,6 +18,7 @@ from speed_model import Packed, prefetch
 from train import atomic_save
 from validation import PERCENT, ValidationCurve
 
+REFERENCE_NLL = 2.4991136020297073
 BATCH = 98304
 MUON = {
     "muon": 0.006,
@@ -26,8 +27,11 @@ MUON = {
     "muon-fp8": 0.006,
     "muon12-fp8": 0.012,
     "muon-fused": 0.006,
+    "muon-mixed": 0.006,
+    "normuon-mixed": 0.006,
+    "muon12-mixed": 0.012,
 }
-RECIPES = ("reference", "packed", "nodrop", "fp8", "fused", *MUON)
+RECIPES = ("reference", "packed", "nodrop", "fp8", "fused", "mixed", *MUON)
 
 
 def schedule(progress):
@@ -57,7 +61,7 @@ def main(pack, folder, recipe, rows):
     fast = recipe != "reference"
     preset = Preset()
     model_type = Packed if fast else ProteinTransformer
-    fused = recipe.endswith(("fp8", "fused"))
+    fused = recipe.endswith(("fp8", "fused", "mixed"))
     if fused:
         from speed_te import Fused
 
@@ -69,7 +73,7 @@ def main(pack, folder, recipe, rows):
         bond_std=data.foldcomp_info["bond_std"],
     ).to(device)
     if fused:
-        model.setup(recipe.endswith("fp8"))
+        model.setup(recipe.split("-")[-1])
     elif fast:
         model.setup(0.0 if recipe.endswith("nodrop") else 0.1)
     else:
@@ -77,7 +81,7 @@ def main(pack, folder, recipe, rows):
     if recipe in MUON:
         from speed_muon import Hybrid
 
-        opt = Hybrid(model, MUON[recipe])
+        opt = Hybrid(model, MUON[recipe], normalize=recipe.startswith("normuon"))
     else:
         opt = torch.optim.AdamW(
             model.parameters(), lr=0.0003, weight_decay=0.01, fused=True
@@ -107,10 +111,27 @@ def main(pack, folder, recipe, rows):
         raise ValueError("Validation panel mismatch")
     marks = list(PERCENT[1:] if rows == 5_000_000 else (10, 25, 50, 75, 100))
 
+    def model_state():
+        return dict(
+            model_state_dict=model.state_dict(),
+            architecture=preset.to_dict(),
+            step=step,
+            position=(step, tokens, 0, step, proteins),
+            signature=sig,
+        )
+
     def validate():
         curve.record(model, step, tokens, proteins)
         point = curve.points[-1]
         point["elapsed_s"] = round(time.monotonic() - start, 3)
+        if (
+            rows == 5_000_000
+            and point["masked_nll"] <= REFERENCE_NLL
+            and not (folder / "target.pt").exists()
+        ):
+            point["target_reached"] = True
+            atomic_save(model_state(), folder / "target.pt")
+            print("TARGET", step, tokens, point["elapsed_s"], flush=True)
         curve.write()
         print(
             "VALID",
@@ -145,6 +166,8 @@ def main(pack, folder, recipe, rows):
         if fast:
             model.layout = layout
         n = int(data.length[r].sum())
+        if fused:
+            model.progress = tokens / target
         ratio = schedule((tokens + n) / target)
         opt.param_groups[0]["lr"] = 0.0003 * ratio
         opt.zero_grad(set_to_none=True)
@@ -185,13 +208,7 @@ def main(pack, folder, recipe, rows):
                 print(line, file=f)
             mark, previous = now, tokens
         if step % 1000 == 0 or tokens == target:
-            state = dict(
-                model_state_dict=model.state_dict(),
-                architecture=preset.to_dict(),
-                step=step,
-                position=(step, tokens, 0, step, proteins),
-                signature=sig,
-            )
+            state = model_state()
             atomic_save(
                 dict(
                     **state,

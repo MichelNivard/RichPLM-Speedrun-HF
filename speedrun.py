@@ -68,6 +68,10 @@ def main():
             "muon-fp8",
             "muon12-fp8",
             "muon-fused",
+            "mixed",
+            "muon-mixed",
+            "normuon-mixed",
+            "muon12-mixed",
         ),
     )
     p.add_argument("--repo", required=True)
@@ -79,6 +83,8 @@ def main():
     if not re.fullmatch(re.escape(user) + "/[A-Za-z0-9._-]+", a.repo):
         p.error("Choose your personal namespace")
     rows = int(a.scale[0]) * 1_000_000
+    if rows == 5_000_000 and a.recipe.endswith("fp8"):
+        p.error("Full-stack FP8 is a 1M diagnostic. Use a mixed or BF16 recipe at 5M.")
     minutes = a.minutes if a.minutes is not None else (24 if rows == 1_000_000 else 85)
     if not 1 <= minutes <= 110:
         p.error("Invalid time limit")

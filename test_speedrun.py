@@ -101,3 +101,61 @@ class SpeedTests(unittest.TestCase):
         jobs = [job(1_000_000, 25), job(5_000_000, 85), job(1_000_000, 25)]
         self.assertEqual(speedrun.reserve(jobs, 1_000_000), 54)
         self.assertEqual(speedrun.reserve(jobs, 5_000_000), 87)
+
+    def test_selective_precision(self):
+        from speed_te import precision_ranges
+
+        for frac, active in (
+            (0, 0),
+            (0.02999, 0),
+            (0.03, 12),
+            (0.79, 12),
+            (0.80, 0),
+            (1, 0),
+        ):
+            ranges = precision_ranges("mixed", frac, 16)
+            flags = [enabled for a, b, enabled in ranges for i in range(a, b)]
+            self.assertEqual(len(flags), 16)
+            self.assertEqual(sum(flags), active)
+            self.assertFalse(any(flags[:2] + flags[-2:]))
+            self.assertEqual(precision_ranges("fused", frac, 16), [(0, 16, False)])
+
+    def test_limits_before_submission(self):
+        import io
+        import sys
+        from contextlib import redirect_stderr
+
+        with patch.object(speedrun, "HfApi") as create, redirect_stderr(io.StringIO()):
+            api = create.return_value
+            api.whoami.return_value = {"name": "me"}
+            env = dict(SPEEDRUN=speedrun.TAG, TRAIN_ROWS="5000000", TIME_LIMIT_MIN="98")
+            api.list_jobs.return_value = [
+                SimpleNamespace(environment=env, flavor="h200")
+            ] * 3
+            for recipe in ("muon-mixed", "fp8", "muon-fp8"):
+                with (
+                    patch.object(
+                        sys,
+                        "argv",
+                        ["speedrun.py", "5m", recipe, "--repo", "me/out", "--execute"],
+                    ),
+                    self.assertRaises(SystemExit),
+                ):
+                    speedrun.main()
+            api.create_repo.assert_not_called()
+            api.run_job.assert_not_called()
+
+    def test_normuon_scale(self):
+        from speed_muon import normalize_update
+
+        for rows, cols in [(16, 32), (32, 16), (16, 16)]:
+            x = torch.randn(4, rows, cols)
+            x[0].zero_()
+            v = torch.zeros(4, rows, 1) if rows >= cols else torch.zeros(4, 1, cols)
+            y = normalize_update(x, v)
+            torch.testing.assert_close(x.norm(dim=(1, 2)), y.norm(dim=(1, 2)))
+        opt = Hybrid(self.model, 0.006, normalize=True)
+        for p in self.model.parameters():
+            p.grad = torch.randn_like(p)
+        opt.step()
+        self.assertTrue(all(x.isfinite().all() for x in opt.variance))

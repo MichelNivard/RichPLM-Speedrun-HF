@@ -51,6 +51,10 @@ def verify(summary, curve, records, rows, recipe):
         raise ValueError("Benchmark settings or validation masks changed")
     if rows == 5_000_000 and (sig["tokens"], summary["step"]) != (1419835055, 16478):
         raise ValueError("5M exposure changed")
+    if rows == 1_000_000 and len(curve["points"]) != 6:
+        raise ValueError("Missing validation checkpoints")
+    if rows == 5_000_000 and len(curve["points"]) != 23:
+        raise ValueError("Missing validation checkpoints")
     for record in records:
         expected_loss = 0.2 * record["mlm"] + 0.8 * sum(record[k] for k in AUX) / 7
         if not math.isclose(expected_loss, record["total_loss"], rel_tol=2e-6):
@@ -88,6 +92,9 @@ def read_job(api, job):
     points = verify(summary, curve, log, rows, recipe)
     if env["CODE_REV"] != summary["code"]:
         raise ValueError("Code revision mismatch")
+    hits = [p for p in points if p["masked_nll"] <= 2.4991136020297073]
+    if hits and rows == 5_000_000 and prefix + "target.pt" not in files:
+        raise ValueError("Missing time-to-target weights")
     result = dict(
         proteins=rows,
         recipe=recipe,
@@ -96,6 +103,9 @@ def read_job(api, job):
         nll=summary["nll"],
         train_s=round(summary["elapsed_s"], 3),
         job_s=job.durations.running_secs,
+        first_target_step=hits[0]["step"] if hits else "",
+        first_target_train_s=hits[0]["elapsed_s"] if hits else "",
+        first_target_proteins=hits[0]["proteins"] if hits else "",
         peak_GB=round(summary["peak_GB"], 3),
         reserved_GB=round(summary["reserved_GB"], 3),
     )
@@ -105,6 +115,7 @@ def read_job(api, job):
             recipe=recipe,
             step=p["step"],
             residues=p["tokens"],
+            seen=p["proteins"],
             nll=p["masked_nll"],
             elapsed_s=p["elapsed_s"],
         )
@@ -118,7 +129,7 @@ def main():
     args = parser.parse_args()
     api = HfApi()
     results, curves = [], []
-    for job in api.list_jobs():
+    for job in api.list_jobs(namespace=api.whoami()["name"]):
         if (job.environment or {}).get(
             "SPEEDRUN"
         ) != TAG or job.status.stage != "COMPLETED":

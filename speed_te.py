@@ -38,22 +38,31 @@ def projections(layer, te):
     return blocks
 
 
+def precision_ranges(mode, progress, layers):
+    """Intervals of zero-based layers. Only the middle interval can use FP8."""
+    if mode == "fp8":
+        return [(0, layers, True)]
+    if mode == "mixed" and 0.03 <= progress < 0.80:
+        return [(0, 2, False), (2, layers - 2, True), (layers - 2, layers, False)]
+    return [(0, layers, False)]
+
+
 class Fused(Packed):
-    def setup(self, fp8):
+    def setup(self, mode):
         import transformer_engine.pytorch as te
         from transformer_engine.common import recipe
 
-        self.fp8 = fp8
+        self.mode = mode
+        self.progress = 0.0
         self.ctx = partial(
             te.fp8_autocast,
-            enabled=fp8,
             fp8_recipe=recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID),
         )
         # Deliberately keep TE wrappers outside the state dict. The forward
         # and validation paths see the very same trainable nn.Parameters.
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             self.wrappers = [projections(layer, te) for layer in self.encoder.layers]
-        self.checked = False
+        self.checked = None
 
     def encode(self, ids, valid):
         if not self.training:
@@ -67,18 +76,25 @@ class Fused(Packed):
             h = F.pad(h, (0, 0, 0, pad))
             cu = torch.cat((cu, cu[-1:] + pad))
         h = h.bfloat16()
-        with self.ctx():
-            for qkv, out, mlp in self.wrappers:
-                q, k, v = qkv(h).view(-1, 3, self.preset.heads, 64).unbind(1)
-                hidden = Flash.apply(q, k, v, cu, 0.0)
-                h = h + out(hidden.flatten(1))
-                h = h + mlp(h)
-        if not self.checked:
-            count = sum(bool(m.fp8) for block in self.wrappers for m in block)
-            print("FP8 active modules", count, flush=True)
-            if count != (3 * len(self.wrappers) if self.fp8 else 0):
+        ranges = precision_ranges(self.mode, self.progress, len(self.wrappers))
+        for lo, hi, enabled in ranges:
+            with self.ctx(enabled=enabled):
+                for qkv, out, mlp in self.wrappers[lo:hi]:
+                    q, k, v = qkv(h).view(-1, 3, self.preset.heads, 64).unbind(1)
+                    hidden = Flash.apply(q, k, v, cu, 0.0)
+                    h = h + out(hidden.flatten(1))
+                    h = h + mlp(h)
+        if self.checked != ranges:
+            active = [bool(m.fp8) for block in self.wrappers for m in block]
+            expected = [
+                enabled for lo, hi, enabled in ranges for _ in range(3 * (hi - lo))
+            ]
+            print(
+                "FP8 active modules", sum(active), "progress", self.progress, flush=True
+            )
+            if active != expected:
                 raise ValueError("Unexpected projection precision")
-            self.checked = True
+            self.checked = ranges
         h = self.norm(h[: len(indices)].float())
         result = h.new_zeros((ids.numel(), h.shape[1]))
         return result.index_copy_(0, indices, h).view(*ids.shape, h.shape[1])

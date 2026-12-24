@@ -28,7 +28,7 @@ export OUT=YOUR_USERNAME/richplm-eight-screen
 python speedrun.py 1m reference --repo "$OUT"
 ```
 
-The example checks availability and the live rate. Add `--execute` to submit paid work. Use a fresh private output name for every run. Submit one at a time and wait for the job ID before the next submission. The Jobs ledger reserves each full timeout plus two minutes, with a separate $25 ceiling per scale across the account's visible jobs carrying the same experiment tag. There are no automatic retries. Use `--minutes` to override the 24-minute or 85-minute default timeout. The limiter cannot coordinate simultaneous submissions from independent machines.
+The example checks the hardware catalogue and live rate. Add `--execute` to submit paid work. Use a fresh private output name for every run. Submit one at a time and wait for the job ID before the next submission. The Jobs ledger reserves each full timeout plus two minutes, with a separate $25 ceiling per scale across the account's visible jobs carrying the same experiment tag. There are no automatic retries. Use `--minutes` to override the 24-minute or 85-minute default timeout. The limiter cannot coordinate simultaneous submissions from independent machines.
 
 | Recipe | Encoder and optimizer |
 | --- | --- |
@@ -39,12 +39,16 @@ The example checks availability and the live rate. Add `--execute` to submit pai
 | `muon-nodrop` | Packed BF16 with Muon at 0.006 and dropout disabled |
 | `fused`, `fp8` | Packed Transformer Engine with BF16 residuals, fused layer norms and MLP, no dropout, AdamW. Use BF16 or delayed-scaling FP8 projections. |
 | `muon-fused`, `muon-fp8`, `muon12-fp8` | Same fused paths with Muon. The last variant doubles its peak learning rate. |
+| `mixed`, `muon-mixed`, `muon12-mixed` | Selective FP8 with AdamW or Muon at 0.006 or 0.012. Use BF16 during warm-up and the final fifth. |
+| `normuon-mixed` | Same selective FP8 schedule with [NorMuon](https://arxiv.org/abs/2510.05491) at 0.006. Track mean-square updates along the shorter axis with decay 0.95 and restore each matrix norm. |
 
-The [Muon](https://github.com/KellerJordan/Muon) implementation batches like-shaped layers, separates Q, K and V and applies five Newton–Schulz iterations. Momentum rises from 0.85 to 0.95 over 300 steps. Embeddings, layer norms, biases and all prediction heads stay on fused AdamW at peak 0.0003. The FP8 path checks all 48 Transformer Engine modules and shares FP32 parameters with the original evaluation model. Each chain gets its own segment, including a separate alignment segment if required. The packed kernel calls the PyTorch FlashAttention operators in the pinned NVIDIA container.
+The full-stack FP8 variants are 1M diagnostics. At 5M the mixed recipes keep the first two and last two blocks in BF16. The projection modules in layers 3–14 use FP8 only when the fraction of residues processed at step start is at least 3% and below 80%. The attention kernel runs in BF16. Heads and validation stay on the original path throughout. The worker verifies the set of FP8 modules at each transition.
+
+The [Muon](https://github.com/KellerJordan/Muon) implementation batches like-shaped layers, separates Q, K and V and applies five Newton–Schulz iterations. Momentum rises from 0.85 to 0.95 over 300 steps. Embeddings, layer norms, biases and all prediction heads stay on fused AdamW at peak 0.0003. The precision check covers all 48 Transformer Engine modules and the training modules share FP32 parameters with the original evaluation model. Each chain gets its own segment, including a separate alignment segment if required. The packed kernel calls the PyTorch FlashAttention operators in the pinned NVIDIA container.
 
 ## Inspect results
 
-Each output repository contains the submitted source archive and a directory under `runs/RECIPE/`. Look for `summary.json`, `steps.jsonl`, `validation_curve.json`, `latest.pt` and `final.pt`. The latter loads through the original `model.load_checkpoint_model`. Latest snapshots include optimizer state. The speedrun launcher starts fresh runs only. FP8 scaling history is transient, so snapshots do not provide exact FP8 replay.
+Each output repository contains the submitted source archive and a directory under `runs/RECIPE/`. Look for `summary.json`, `steps.jsonl`, `validation_curve.json`, `latest.pt` and `final.pt`. At 5M, the first validation point at or below 2.4991136020297073 also saves `target.pt`. This is a discrete check. The model may have reached that loss earlier between validation points. Both model checkpoints load through the original `model.load_checkpoint_model`. Latest snapshots include optimizer state. The speedrun launcher starts fresh runs only. FP8 scaling history is transient, so snapshots do not provide exact FP8 replay.
 
 ```bash
 python speed_report.py work/report
